@@ -16,7 +16,8 @@ from sklearn.dummy import DummyRegressor
 from data import cv_splits, split_frame
 from dstk.leakage import frame_fingerprint
 from features import ALL_INPUT_COLS, RAW_INPUT_COLS, build_feature_frame, extract_features
-from modeling import abs_log_error, model_input_cols
+from aqar_benchmark_mapper import AqarBenchmarkMapper
+from modeling import abs_log_error, candidates, model_input_cols
 
 ROOT = Path(__file__).resolve().parent
 
@@ -77,8 +78,16 @@ def single_features(rec: dict) -> dict:
 
 @lru_cache(maxsize=1)
 def load_pipeline():
-    artifact = joblib.load(ROOT / "house_price_model.joblib")
-    return artifact["pipeline"]
+    """Trained artifact if present; otherwise train the champion architecture
+    (relative/anchored GBR, as selected by train.py) on the training split so
+    the test suite passes from a clean checkout with no artifact committed."""
+    artifact_path = ROOT / "house_price_model.joblib"
+    if artifact_path.exists():
+        return joblib.load(artifact_path)["pipeline"]
+    s = _split_cache()
+    cols = model_input_cols("v2")
+    model = candidates("v2", mapper=AqarBenchmarkMapper())["relative_gbr"]
+    return model.fit(s.train[cols], np.log(s.train["price"].to_numpy(float)))
 
 
 @lru_cache(maxsize=1)
@@ -90,10 +99,15 @@ def get_frozen_test() -> tuple:
     return X, y
 
 
-@lru_cache(maxsize=1)
+# Committed fingerprint of the frozen held-out test set (features + log price).
+# Regenerate ONLY on purpose if the split/data intentionally change:
+#   python -c "import project_hooks as h; X,y=h.get_frozen_test(); \
+#       print(h.frame_fingerprint(X.assign(__y__=y)))"
+EXPECTED_FROZEN_FINGERPRINT = "7b6ef6bfe6db06c22a9deed2e1cb03d9552be89335cc4d68033e19ce435f23a9"
+
+
 def expected_frozen_fingerprint() -> str:
-    X, y = get_frozen_test()
-    return frame_fingerprint(X.assign(__y__=y))
+    return EXPECTED_FROZEN_FINGERPRINT
 
 
 @lru_cache(maxsize=1)

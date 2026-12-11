@@ -11,13 +11,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import joblib
 import numpy as np
 import pandas as pd
 
 from data import split_frame
 from dstk.stats import bootstrap_ci
-from modeling import abs_log_error, model_input_cols, price_metrics
+from modeling import abs_log_error, interval_coverage, price_metrics
+from predict import ModelNotTrainedError, load_artifact
 
 ROOT = Path(__file__).resolve().parent
 REPORTS_DIR = ROOT / "reports"
@@ -27,7 +27,10 @@ REPORTS_DIR.mkdir(exist_ok=True)
 def evaluate_slices():
     split = split_frame()
     test_df = split.test
-    artifact = joblib.load(ROOT / "house_price_model.joblib")
+    try:
+        artifact = load_artifact()
+    except ModelNotTrainedError as exc:
+        raise SystemExit(str(exc)) from exc
     pipeline = artifact["pipeline"]
     feature_cols = artifact["feature_cols"]
 
@@ -104,6 +107,17 @@ def evaluate_slices():
             "MdAPE_pct": m_inv["MdAPE_pct"],
             "median_bias_pct": m_inv["median_bias_pct"],
         })
+
+    conformal = artifact.get("conformal") or {}
+    if conformal.get("q_log"):
+        cov = interval_coverage(price_true, price_pred, conformal["q_log"])
+        print(f"\nConformal {conformal.get('level', 0.9):.0%} interval coverage on test: "
+              f"{cov['coverage']:.3f} (n={cov['n']}, width x{cov['width_ratio_upper_over_lower']:.2f})")
+        slices_report.append({
+            "slice_category": "prediction_interval", "slice_name": "conformal_coverage",
+            "n": cov["n"], "MAPE_pct": float("nan"), "MdAPE_pct": float("nan"),
+            "median_bias_pct": float("nan"), "coverage": cov["coverage"],
+            "level": conformal.get("level", 0.9)})
 
     df_slices = pd.DataFrame(slices_report)
     print("\n=== Worst Performing Slices (Sorted by MAPE) ===")

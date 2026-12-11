@@ -1,49 +1,49 @@
-"""FastAPI Serving Application for Riyadh House Price Prediction.
+"""FastAPI serving for the Riyadh villa price estimator.
 
-Provides endpoints for:
-- Health & metadata inspection
-- Price prediction with calibrated benchmarks (both historical and 2026 calibrated levels)
-- Input contract validation
+Run `python train.py` first (builds house_price_model.joblib locally), then:
+    uvicorn api:app --port 8000
+Endpoints: GET /health, POST /predict, POST /predict_batch.
+If the artifact is missing the API answers 503 with instructions instead of
+crashing. Prediction logic lives in predict.py (shared with the CLI/notebook).
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import joblib
-import numpy as np
-import pandas as pd
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from aqar_benchmark_mapper import AqarBenchmarkMapper
-from features import ALL_INPUT_COLS, extract_features
+from predict import MODEL_PATH, ModelNotTrainedError, load_artifact, predict_property
 
 ROOT = Path(__file__).resolve().parent
 
 app = FastAPI(
     title="Riyadh Villa Price Estimator API",
-    description="Estimates Riyadh villa asking prices based on machine learning and Aqar benchmark calibration.",
-    version="2.0.0",
+    description=("Estimates Riyadh villa asking prices (2015-16 level) with a "
+                 "conformal prediction interval, plus a 2026 figure scaled by "
+                 "the Aqar index growth ratio. Research estimate, not a "
+                 "certified valuation."),
+    version="3.0.0",
 )
 
-# Global artifacts loaded at startup
 _MODEL_ARTIFACT = None
 _MAPPER = None
+MODEL_FILE = MODEL_PATH  # monkeypatched in tests
 
 
-def get_model():
+def get_model() -> dict:
     global _MODEL_ARTIFACT
     if _MODEL_ARTIFACT is None:
-        model_path = ROOT / "house_price_model.joblib"
-        if not model_path.exists():
-            raise RuntimeError("Model artifact not found. Please run train.py first.")
-        _MODEL_ARTIFACT = joblib.load(model_path)
+        try:
+            _MODEL_ARTIFACT = load_artifact(MODEL_FILE)
+        except ModelNotTrainedError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
     return _MODEL_ARTIFACT
 
 
-def get_mapper():
+def get_mapper() -> AqarBenchmarkMapper:
     global _MAPPER
     if _MAPPER is None:
         _MAPPER = AqarBenchmarkMapper()
@@ -51,21 +51,37 @@ def get_mapper():
 
 
 class PropertyInput(BaseModel):
-    size: float = Field(..., ge=100.0, le=1200.0, description="Plot size in square meters (100 to 1200 m²)")
-    district: str = Field(..., min_length=2, description="Riyadh district name, e.g., 'النرجس' or 'حي الياسمين - الرياض'")
-    bedrooms: Optional[float] = Field(None, ge=1.0, le=20.0, description="Number of bedrooms (optional, imputed if missing)")
-    bathrooms: Optional[float] = Field(None, ge=1.0, le=15.0, description="Number of bathrooms (optional, imputed if missing)")
-    details: Optional[str] = Field("", description="Full text description of the property")
+    size: float = Field(..., ge=100.0, le=1200.0,
+                        description="Plot size in m2 (training range 100-1200)")
+    district: str = Field(..., min_length=2,
+                          description="Riyadh district, e.g. 'النرجس' or 'حي الياسمين - الرياض'")
+    bedrooms: Optional[float] = Field(None, ge=1.0, le=20.0)
+    bathrooms: Optional[float] = Field(None, ge=1.0, le=15.0)
+    details: Optional[str] = Field("", description="Listing description text")
     title: Optional[str] = Field("", description="Listing title")
 
 
+class PredictionInterval(BaseModel):
+    level: float
+    lower_2016_sar: float
+    upper_2016_sar: float
+    lower_2026_sar: float
+    upper_2026_sar: float
+    note: str
+
+
 class PricePredictionResponse(BaseModel):
-    predicted_price_2016_sar: float = Field(..., description="Estimated price at 2015-2016 baseline price level (SAR)")
-    predicted_price_2026_sar: float = Field(..., description="Estimated price scaled to 2026 Aqar market level (SAR)")
-    aqar_benchmark_2026_sar: float = Field(..., description="Aqar benchmark median for the district and size bucket (SAR)")
-    growth_ratio_applied: float = Field(..., description="Scaling factor from 2015-16 to 2026")
-    size_bucket: str = Field(..., description="Unified size bracket")
-    is_district_benchmark_imputed: bool = Field(..., description="True if district was not in Aqar index and city median was used")
+    district: str
+    size_m2: float
+    size_bucket: str
+    champion_name: Optional[str] = None
+    predicted_price_2016_sar: float
+    predicted_price_2026_sar: float
+    prediction_interval: Optional[PredictionInterval] = None
+    aqar_benchmark_2026_sar: float
+    growth_ratio_applied: float
+    is_district_benchmark_imputed: bool
+    warnings: List[str]
     features_used: Dict[str, Any]
 
 
@@ -73,55 +89,38 @@ class BatchPredictionRequest(BaseModel):
     properties: List[PropertyInput] = Field(..., min_length=1, max_length=100)
 
 
+def _round_money(result: dict) -> dict:
+    for key in ("predicted_price_2016_sar", "predicted_price_2026_sar",
+                "aqar_benchmark_2026_sar"):
+        result[key] = round(result[key], -3)
+    result["growth_ratio_applied"] = round(result["growth_ratio_applied"], 4)
+    interval = result.get("prediction_interval")
+    if interval:
+        for key in ("lower_2016_sar", "upper_2016_sar",
+                    "lower_2026_sar", "upper_2026_sar"):
+            interval[key] = round(interval[key], -3)
+    return result
+
+
 @app.get("/health")
 def health_check():
     artifact = get_model()
     return {
         "status": "healthy",
-        "model_version": "v2.0.0",
+        "model_version": app.version,
         "champion_architecture": artifact.get("champion_name"),
         "training_samples": artifact.get("n_train"),
+        "prediction_interval_level": (artifact.get("conformal") or {}).get("level"),
     }
 
 
 @app.post("/predict", response_model=PricePredictionResponse)
 def predict_single_price(prop: PropertyInput):
-    artifact = get_model()
-    mapper = get_mapper()
-
-    pipeline = artifact["pipeline"]
-    feature_cols = artifact["feature_cols"]
-
-    # Extract single features
-    row_dict = extract_features(
-        details=prop.details or "",
-        title=prop.title or "",
-        size=prop.size,
-        bedrooms=prop.bedrooms,
-        bathrooms=prop.bathrooms,
-        district=prop.district,
-    )
-
-    df_in = pd.DataFrame([row_dict])[feature_cols]
-
-    # Predict log(price)
-    pred_log = pipeline.predict(df_in)[0]
-    pred_hist_price = float(np.exp(pred_log))
-
-    # Benchmark calibration to 2026
-    bm = mapper.get_benchmark(prop.district, prop.size)
-    growth_ratio = bm["growth_ratio"]
-    pred_2026_price = pred_hist_price * growth_ratio
-
-    return PricePredictionResponse(
-        predicted_price_2016_sar=round(pred_hist_price, -3),
-        predicted_price_2026_sar=round(pred_2026_price, -3),
-        aqar_benchmark_2026_sar=round(bm["avg_price_2026"], -3),
-        growth_ratio_applied=round(growth_ratio, 4),
-        size_bucket=bm["size_bucket"],
-        is_district_benchmark_imputed=bm["is_imputed"],
-        features_used={k: row_dict[k] for k in feature_cols if k != "neighborhood"},
-    )
+    result = predict_property(
+        get_model(), get_mapper(), size=prop.size, district=prop.district,
+        bedrooms=prop.bedrooms, bathrooms=prop.bathrooms,
+        title=prop.title or "", details=prop.details or "")
+    return _round_money(result)
 
 
 @app.post("/predict_batch", response_model=List[PricePredictionResponse])

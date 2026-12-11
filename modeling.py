@@ -18,7 +18,6 @@ from sklearn.linear_model import Ridge
 from sklearn.model_selection import KFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler, TargetEncoder
-from xgboost import XGBRegressor
 
 from data import RANDOM_STATE
 from features import CATEGORICAL_COL, FEATURE_COLS
@@ -87,9 +86,6 @@ class AnchoredRegressor(BaseEstimator, RegressorMixin):
 # ----------------------------------------------------------------------------- candidates
 GBR_PR1_PARAMS = dict(n_estimators=160, max_depth=4, min_samples_leaf=12, min_samples_split=24,
                       subsample=0.85, max_features=0.85, learning_rate=0.05, random_state=RANDOM_STATE)
-XGB_PR1_PARAMS = dict(n_estimators=140, max_depth=4, min_child_weight=8, subsample=0.85,
-                      colsample_bytree=0.85, reg_alpha=0.5, reg_lambda=2.0, learning_rate=0.05,
-                      random_state=RANDOM_STATE, n_jobs=1)
 HGB_DEFAULT_PARAMS = dict(max_iter=300, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf=20,
                           l2_regularization=1.0, early_stopping=False, random_state=RANDOM_STATE)
 
@@ -101,7 +97,6 @@ def candidates(feature_set: str = "v2", mapper=None) -> dict:
         "ridge": make_pipeline(Ridge(alpha=10.0), feature_set, scale=True),
         "gbr_pr1_params": make_pipeline(GradientBoostingRegressor(**GBR_PR1_PARAMS), feature_set),
         "hgb": make_pipeline(HistGradientBoostingRegressor(**HGB_DEFAULT_PARAMS), feature_set),
-        "xgb_pr1_params": make_pipeline(XGBRegressor(**XGB_PR1_PARAMS), feature_set),
     }
     if mapper is not None:
         c["relative_gbr"] = AnchoredRegressor(
@@ -109,8 +104,8 @@ def candidates(feature_set: str = "v2", mapper=None) -> dict:
     return c
 
 
-COMPLEXITY_ORDER = ["dummy_median", "ridge", "gbr_pr1_params", "hgb", "xgb_pr1_params",
-                    "hgb_tuned", "xgb_tuned", "relative_gbr"]
+COMPLEXITY_ORDER = ["dummy_median", "ridge", "gbr_pr1_params", "hgb",
+                    "hgb_tuned", "relative_gbr"]
 
 HGB_SEARCH_SPACE = {
     "model__learning_rate": [0.02, 0.03, 0.05, 0.08, 0.1],
@@ -119,15 +114,6 @@ HGB_SEARCH_SPACE = {
     "model__min_samples_leaf": [10, 20, 40, 80],
     "model__l2_regularization": [0.0, 0.5, 1.0, 3.0, 10.0],
     "model__max_features": [0.5, 0.7, 1.0],
-}
-XGB_SEARCH_SPACE = {
-    "model__n_estimators": [200, 400, 700],
-    "model__learning_rate": [0.02, 0.03, 0.05, 0.08],
-    "model__max_depth": [3, 4, 5, 6],
-    "model__min_child_weight": [1, 4, 8, 16],
-    "model__subsample": [0.7, 0.85, 1.0],
-    "model__colsample_bytree": [0.6, 0.85, 1.0],
-    "model__reg_lambda": [0.5, 2.0, 5.0, 10.0],
 }
 
 
@@ -153,4 +139,34 @@ def price_metrics(price_true, price_pred) -> dict:
         "median_bias_pct": float((np.exp(np.median(le)) - 1) * 100),
         "R2_log_price": float(r2),
         "MAE_SAR": float(np.mean(np.abs(p - t))),
+    }
+
+
+# ----------------------------------------------------------------------------- conformal interval
+def conformal_quantile(abs_log_residuals, level: float = 0.90) -> float:
+    """Split-conformal quantile of |log(price) - log(pred)|.
+
+    Calibrate on out-of-fold residuals from the TRAINING set only; the
+    resulting interval is pred * exp(-q) .. pred * exp(+q). The finite-sample
+    correction ceil((n+1)*level)/n is the standard split-conformal rank.
+    """
+    r = np.sort(np.asarray(abs_log_residuals, float))
+    r = r[np.isfinite(r)]
+    if r.size == 0:
+        raise ValueError("conformal_quantile: no finite residuals")
+    rank = int(np.ceil((r.size + 1) * level))
+    rank = min(max(rank, 1), r.size)
+    return float(r[rank - 1])
+
+
+def interval_coverage(price_true, price_pred, q_log: float) -> dict:
+    """Empirical coverage and width of pred*exp(+-q) on labelled data."""
+    t, p = np.asarray(price_true, float), np.asarray(price_pred, float)
+    inside = np.abs(np.log(t / p)) <= q_log
+    return {
+        "n": int(t.size),
+        "coverage": float(inside.mean()),
+        "q_log": float(q_log),
+        "width_ratio_upper_over_lower": float(np.exp(2 * q_log)),
+        "median_half_width_pct": float((np.exp(q_log) - 1) * 100),
     }
