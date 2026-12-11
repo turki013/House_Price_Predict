@@ -1,0 +1,6 @@
+# Optional: live-listing collection (collect_live_listings.py) and
+# executing main.ipynb headlessly. Not needed to train/serve/test.
+requests>=2.31
+beautifulsoup4>=4.12
+nbconvert>=7.10
+ipykernel>=6.29
